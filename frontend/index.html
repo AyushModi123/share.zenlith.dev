@@ -1110,6 +1110,7 @@
         let receivedSize = 0;
         let transferActive = false;
         const pendingOffers = [];   // queued incoming file-offers
+        let pendingCandidates = []; // ICE candidates that arrived before the remote description
 
         // ---------------------------------------------------------------
         // Elements
@@ -1217,41 +1218,76 @@
                     maybeShowNextOffer();
                     break;
 
+                // Every message below is only honoured from the one peer we
+                // are transferring with, and only at the step we expect it.
+                // Anyone else in the room (a network room can hold strangers
+                // behind the same public IP) is ignored, so they can't take
+                // over a transfer, receive a file meant for someone else, or
+                // cancel ours.
                 case 'file-accept':
+                    // Only the peer we offered a file to, and only once.
+                    if (!isFrom(msg) || !outgoingFile || pc) return;
                     showToast('Transfer accepted. Starting…');
                     setupWebRTC(true, msg.from);
                     break;
 
                 case 'file-decline':
+                    if (!isFrom(msg) || !outgoingFile || pc) return;
                     showToast('Transfer was declined.');
                     resetTransfer();
                     break;
 
-                case 'offer':
+                case 'offer': {
+                    // Only the sender whose file we accepted, and only once.
+                    if (!isFrom(msg) || !incomingFileMeta || !transferActive || pc) return;
                     setupWebRTC(false, msg.from);
-                    pc.setRemoteDescription(new RTCSessionDescription(JSON.parse(msg.sdp)))
-                        .then(() => pc.createAnswer())
-                        .then(answer => pc.setLocalDescription(answer))
+                    const answerPc = pc;
+                    answerPc.setRemoteDescription(new RTCSessionDescription(JSON.parse(msg.sdp)))
+                        .then(() => { flushCandidates(answerPc); return answerPc.createAnswer(); })
+                        .then(answer => answerPc.setLocalDescription(answer))
                         .then(() => {
-                            wsSend({ type: 'answer', to: msg.from, sdp: JSON.stringify(pc.localDescription) });
+                            if (pc !== answerPc) return; // transfer was reset meanwhile
+                            wsSend({ type: 'answer', to: msg.from, sdp: JSON.stringify(answerPc.localDescription) });
                         })
                         .catch(e => console.error('offer handling failed', e));
                     break;
+                }
 
-                case 'answer':
-                    if (pc) {
-                        pc.setRemoteDescription(new RTCSessionDescription(JSON.parse(msg.sdp)))
-                            .catch(e => console.error('answer handling failed', e));
+                case 'answer': {
+                    if (!isFrom(msg) || !pc || !outgoingFile || pc.remoteDescription) return;
+                    const offerPc = pc;
+                    offerPc.setRemoteDescription(new RTCSessionDescription(JSON.parse(msg.sdp)))
+                        .then(() => flushCandidates(offerPc))
+                        .catch(e => console.error('answer handling failed', e));
+                    break;
+                }
+
+                case 'ice-candidate': {
+                    if (!isFrom(msg) || !pc) return;
+                    // Candidates can arrive before the offer/answer has been
+                    // applied; adding them then fails and the connection may
+                    // never form. Queue them until the remote description is set.
+                    const cand = new RTCIceCandidate(JSON.parse(msg.candidate));
+                    if (pc.remoteDescription) {
+                        pc.addIceCandidate(cand).catch(e => console.error('addIceCandidate failed', e));
+                    } else {
+                        pendingCandidates.push(cand);
                     }
                     break;
-
-                case 'ice-candidate':
-                    if (pc) {
-                        pc.addIceCandidate(new RTCIceCandidate(JSON.parse(msg.candidate)))
-                            .catch(e => console.error('addIceCandidate failed', e));
-                    }
-                    break;
+                }
             }
+        }
+
+        // True when a signaling message comes from the peer we're transferring with.
+        function isFrom(msg) {
+            return !!targetPeerId && msg.from === targetPeerId;
+        }
+
+        function flushCandidates(forPc) {
+            if (pc !== forPc) return;
+            const queued = pendingCandidates;
+            pendingCandidates = [];
+            queued.forEach(c => forPc.addIceCandidate(c).catch(e => console.error('addIceCandidate failed', e)));
         }
 
         function wsSend(obj) {
@@ -1633,7 +1669,7 @@
                     return;
                 }
 
-                if (!isSender) {
+                if (!isSender && incomingFileMeta) {
                     receiveBuffer.push(e.data);
                     receivedSize += e.data.byteLength;
                     updateProgress(receivedSize, incomingFileMeta.fileSize);
@@ -1701,6 +1737,7 @@
 
         function finishReceive() {
             const meta = incomingFileMeta;
+            if (!meta) return;
             const blob = new Blob(receiveBuffer, { type: meta.fileType || 'application/octet-stream' });
             const url = URL.createObjectURL(blob);
             triggerDownload(url, meta.fileName);
@@ -1767,6 +1804,7 @@
             }
             outgoingFile = null;
             incomingFileMeta = null;
+            pendingCandidates = [];
             receiveBuffer = [];
             receivedSize = 0;
             targetPeerId = null;
